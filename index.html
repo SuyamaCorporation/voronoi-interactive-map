@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ボロノイ図 インタラクティブ マップ</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  #canvas { cursor: crosshair; touch-action: none; display: block; }
+  #canvas.dragging { cursor: grabbing; }
+  .btn-active { ring: 2px; }
+</style>
+</head>
+<body class="bg-slate-900 text-white min-h-screen flex flex-col">
+<header class="p-4 border-b border-slate-700 flex flex-wrap items-center gap-3">
+  <h1 class="text-xl font-bold text-indigo-300 mr-2">ボロノイ図 インタラクティブ マップ</h1>
+
+  <div class="flex gap-2 flex-wrap">
+    <button id="btnColor" onclick="setMode('color')" aria-pressed="true"
+      class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white transition">領域色分け</button>
+    <button id="btnGrad" onclick="setMode('gradient')" aria-pressed="false"
+      class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-700 text-slate-300 hover:bg-slate-600 transition">距離グラデーション</button>
+    <button id="btnMono" onclick="setMode('mono')" aria-pressed="false"
+      class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-700 text-slate-300 hover:bg-slate-600 transition">モノクロ</button>
+  </div>
+
+  <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+    <input type="checkbox" id="showDelaunay" onchange="render()" class="w-4 h-4 accent-indigo-500">
+    Delaunay三角分割
+  </label>
+  <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+    <input type="checkbox" id="showPoints" checked onchange="render()" class="w-4 h-4 accent-indigo-500">
+    中心点表示
+  </label>
+
+  <button onclick="clearAll()" class="ml-auto px-3 py-1.5 rounded-lg text-xs bg-red-900 hover:bg-red-800 text-red-300 transition">クリア</button>
+  <button onclick="addRandom(10)" class="px-3 py-1.5 rounded-lg text-xs bg-slate-700 hover:bg-slate-600 text-slate-300 transition">ランダム追加(10)</button>
+
+  <span class="text-xs text-slate-500">点数: <span id="ptCount">0</span></span>
+</header>
+
+<div class="flex-1 relative overflow-hidden" id="canvasWrap">
+  <canvas id="canvas" aria-label="ボロノイ図キャンバス。クリックで点を追加、ドラッグで移動"></canvas>
+</div>
+
+<footer class="p-2 border-t border-slate-800 text-xs text-slate-600 text-center">
+  クリックで点を追加 / 点をドラッグして移動 / 右クリックで点を削除
+</footer>
+
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+let points = [];
+let colorMode = 'color'; // 'color' | 'gradient' | 'mono'
+let dragging = null;
+let dragOffX = 0, dragOffY = 0;
+let imageData = null;
+
+// Palette (20 distinct colors)
+const PALETTE = [
+  '#6366f1','#ec4899','#f59e0b','#10b981','#3b82f6',
+  '#ef4444','#8b5cf6','#14b8a6','#f97316','#84cc16',
+  '#06b6d4','#d946ef','#fb923c','#4ade80','#60a5fa',
+  '#fbbf24','#a78bfa','#34d399','#f472b6','#38bdf8',
+];
+
+function resize() {
+  const wrap = document.getElementById('canvasWrap');
+  canvas.width = wrap.clientWidth;
+  canvas.height = wrap.clientHeight;
+  render();
+}
+
+window.addEventListener('resize', resize);
+resize();
+
+// ==================== Voronoi (brute-force pixel scan) ====================
+function dist2(ax,ay,bx,by) {
+  return (ax-bx)**2 + (ay-by)**2;
+}
+
+function buildVoronoi() {
+  if (points.length === 0) {
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+    return;
+  }
+
+  const W = canvas.width, H = canvas.height;
+  const imgData = ctx.createImageData(W, H);
+  const data = imgData.data;
+
+  if (colorMode === 'gradient') {
+    // Find max distance for normalization
+    let maxDist = 0;
+    for (let y = 0; y < H; y += 4) {
+      for (let x = 0; x < W; x += 4) {
+        let minD = Infinity;
+        for (const p of points) { const d = dist2(x,y,p.x,p.y); if (d < minD) minD = d; }
+        if (minD > maxDist) maxDist = minD;
+      }
+    }
+    maxDist = Math.sqrt(maxDist);
+
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        let minD = Infinity;
+        for (const p of points) { const d = dist2(x,y,p.x,p.y); if (d < minD) minD = d; }
+        const t = Math.sqrt(minD) / (maxDist || 1);
+        const r = Math.round(lerp(15, 99, t));
+        const g = Math.round(lerp(23, 102, t));
+        const b = Math.round(lerp(42, 241, t));
+        const idx = (y*W+x)*4;
+        data[idx] = r; data[idx+1] = g; data[idx+2] = b; data[idx+3] = 255;
+      }
+    }
+  } else {
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        let minD = Infinity, minIdx = 0, secondD = Infinity;
+        for (let i = 0; i < points.length; i++) {
+          const d = dist2(x, y, points[i].x, points[i].y);
+          if (d < minD) { secondD = minD; minD = d; minIdx = i; }
+          else if (d < secondD) { secondD = d; }
+        }
+
+        let r, g, b;
+        const edgeDist = Math.sqrt(secondD) - Math.sqrt(minD);
+        const onEdge = edgeDist < 1.2;
+
+        if (colorMode === 'mono') {
+          const base = onEdge ? 220 : Math.round(lerp(30, 80, minIdx / (points.length || 1)));
+          r = g = b = base;
+        } else {
+          if (onEdge) { r = g = b = 220; }
+          else {
+            const hex = PALETTE[minIdx % PALETTE.length];
+            [r, g, b] = hexToRGB(hex);
+            r = Math.round(r * 0.7); g = Math.round(g * 0.7); b = Math.round(b * 0.7);
+          }
+        }
+        const idx = (y*W+x)*4;
+        data[idx] = r; data[idx+1] = g; data[idx+2] = b; data[idx+3] = 255;
+      }
+    }
+  }
+
+  ctx.putImageData(imgData, 0, 0);
+}
+
+function hexToRGB(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  return [(n>>16)&255, (n>>8)&255, n&255];
+}
+
+function lerp(a, b, t) { return a + (b-a)*t; }
+
+// ==================== Delaunay ====================
+// Simple O(n^3) Delaunay via circumcircle test
+function circumcircle(ax,ay,bx,by,cx,cy) {
+  const D = 2*(ax*(by-cy)+bx*(cy-ay)+cx*(ay-by));
+  if (Math.abs(D) < 1e-10) return null;
+  const ux = ((ax*ax+ay*ay)*(by-cy)+(bx*bx+by*by)*(cy-ay)+(cx*cx+cy*cy)*(ay-by))/D;
+  const uy = ((ax*ax+ay*ay)*(cx-bx)+(bx*bx+by*by)*(ax-cx)+(cx*cx+cy*cy)*(bx-ax))/D;
+  const r2 = (ax-ux)**2+(ay-uy)**2;
+  return {ux,uy,r2};
+}
+
+function delaunay() {
+  if (points.length < 3) return [];
+  const pts = points;
+  const n = pts.length;
+  const triangles = [];
+
+  // Brute-force for small n
+  for (let i = 0; i < n-2; i++) {
+    for (let j = i+1; j < n-1; j++) {
+      for (let k = j+1; k < n; k++) {
+        const cc = circumcircle(pts[i].x,pts[i].y,pts[j].x,pts[j].y,pts[k].x,pts[k].y);
+        if (!cc) continue;
+        let ok = true;
+        for (let l = 0; l < n; l++) {
+          if (l===i||l===j||l===k) continue;
+          if ((pts[l].x-cc.ux)**2+(pts[l].y-cc.uy)**2 < cc.r2 - 0.5) { ok=false; break; }
+        }
+        if (ok) triangles.push([i,j,k]);
+      }
+    }
+  }
+  return triangles;
+}
+
+function drawDelaunay() {
+  if (points.length < 3) return;
+  const tris = delaunay();
+  ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+  ctx.lineWidth = 1;
+  for (const [a,b,c] of tris) {
+    ctx.beginPath();
+    ctx.moveTo(points[a].x, points[a].y);
+    ctx.lineTo(points[b].x, points[b].y);
+    ctx.lineTo(points[c].x, points[c].y);
+    ctx.closePath();
+    ctx.stroke();
+  }
+}
+
+function drawPoints() {
+  const showPts = document.getElementById('showPoints').checked;
+  if (!showPts) return;
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    const color = PALETTE[i % PALETTE.length];
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 6, 0, Math.PI*2);
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 10px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(i+1, p.x, p.y);
+  }
+}
+
+let renderScheduled = false;
+function render() {
+  if (renderScheduled) return;
+  renderScheduled = true;
+  requestAnimationFrame(() => {
+    renderScheduled = false;
+    buildVoronoi();
+    if (document.getElementById('showDelaunay').checked) drawDelaunay();
+    drawPoints();
+    document.getElementById('ptCount').textContent = points.length;
+  });
+}
+
+// ==================== Interaction ====================
+function getPos(e) {
+  const r = canvas.getBoundingClientRect();
+  if (e.touches) {
+    return { x: e.touches[0].clientX - r.left, y: e.touches[0].clientY - r.top };
+  }
+  return { x: e.clientX - r.left, y: e.clientY - r.top };
+}
+
+function findPoint(x, y, radius=12) {
+  for (let i = points.length-1; i >= 0; i--) {
+    if (dist2(x,y,points[i].x,points[i].y) <= radius*radius) return i;
+  }
+  return -1;
+}
+
+canvas.addEventListener('mousedown', e => {
+  if (e.button === 2) return; // right click handled separately
+  const pos = getPos(e);
+  const idx = findPoint(pos.x, pos.y);
+  if (idx >= 0) {
+    dragging = idx;
+    dragOffX = pos.x - points[idx].x;
+    dragOffY = pos.y - points[idx].y;
+    canvas.classList.add('dragging');
+  } else {
+    points.push({ x: pos.x, y: pos.y });
+    render();
+  }
+});
+
+canvas.addEventListener('mousemove', e => {
+  if (dragging === null) return;
+  const pos = getPos(e);
+  points[dragging].x = pos.x - dragOffX;
+  points[dragging].y = pos.y - dragOffY;
+  render();
+});
+
+canvas.addEventListener('mouseup', () => { dragging = null; canvas.classList.remove('dragging'); });
+canvas.addEventListener('mouseleave', () => { dragging = null; canvas.classList.remove('dragging'); });
+
+canvas.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  const pos = getPos(e);
+  const idx = findPoint(pos.x, pos.y);
+  if (idx >= 0) { points.splice(idx, 1); render(); }
+});
+
+// Touch support
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  const pos = getPos(e);
+  const idx = findPoint(pos.x, pos.y);
+  if (idx >= 0) { dragging = idx; dragOffX = pos.x-points[idx].x; dragOffY = pos.y-points[idx].y; }
+  else { points.push({ x: pos.x, y: pos.y }); render(); }
+});
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault();
+  if (dragging === null) return;
+  const pos = getPos(e);
+  points[dragging].x = pos.x - dragOffX;
+  points[dragging].y = pos.y - dragOffY;
+  render();
+});
+canvas.addEventListener('touchend', () => { dragging = null; });
+
+// Keyboard: Delete last point
+document.addEventListener('keydown', e => {
+  if (e.key === 'Backspace' || e.key === 'Delete') { points.pop(); render(); }
+});
+
+function setMode(m) {
+  colorMode = m;
+  ['color','grad','mono'].forEach(id => {
+    const btn = document.getElementById('btn'+id.charAt(0).toUpperCase()+id.slice(1));
+    if (!btn) return;
+    btn.className = 'px-3 py-1.5 rounded-lg text-xs font-semibold transition ' +
+      (m === id ? 'bg-indigo-600 text-white' : 'bg-slate-700 text-slate-300 hover:bg-slate-600');
+  });
+  render();
+}
+
+function clearAll() { points = []; render(); }
+
+function addRandom(n) {
+  const margin = 40;
+  for (let i = 0; i < n; i++) {
+    points.push({
+      x: margin + Math.random()*(canvas.width-margin*2),
+      y: margin + Math.random()*(canvas.height-margin*2)
+    });
+  }
+  render();
+}
+
+// Initial demo
+addRandom(8);
+</script>
+</body>
+</html>
